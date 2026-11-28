@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: alphaess-google-home-bridge
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: AUTH_SECRET
+        generateValue: true
+      - key: TIMEZONE
+        value: Europe/Amsterdam
+      - key: CONFIG_ENCRYPTION_KEY
+        generateValue: true
