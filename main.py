@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hmac
 import os
 import secrets
@@ -10,11 +11,11 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel
 
-from alphaess_cloud import AlphaESSUnavailable, make_driver
+from alphaess_cloud import AlphaESSApiError, AlphaESSUnavailable, make_driver
 from config_store import load_config, save_config
 from templates import DASHBOARD, SETUP
 
-app = FastAPI(title="AlphaESS Google Home Bridge", version="1.0.0")
+app = FastAPI(title="AlphaESS Google Home Bridge", version="1.1.0")
 AUTH_SECRET = os.getenv("AUTH_SECRET", "")
 TIMEZONE = os.getenv("TIMEZONE", "Europe/Amsterdam")
 _oauth_codes: dict[str, str] = {}
@@ -47,6 +48,10 @@ def _google_error(request_id: str, code: str, message: str) -> dict:
     return {"requestId": request_id, "payload": {"errorCode": code, "debugString": message}}
 
 
+def _driver():
+    return make_driver(_config())
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -60,7 +65,7 @@ async def home():
 @app.get("/setup", response_class=HTMLResponse)
 async def setup_page(request: Request):
     auth = request.headers.get("authorization", "")
-    expected = "Basic " + __import__("base64").b64encode(("setup:" + _secret()).encode()).decode()
+    expected = "Basic " + base64.b64encode(("setup:" + _secret()).encode()).decode()
     if not hmac.compare_digest(auth, expected):
         return HTMLResponse("Authentication required", status_code=401,
                             headers={"WWW-Authenticate": 'Basic realm="AlphaESS setup"'})
@@ -76,7 +81,7 @@ async def save_setup(
     TIMEZONE: str = Form("Europe/Amsterdam"),
 ):
     auth = request.headers.get("authorization", "")
-    expected = "Basic " + __import__("base64").b64encode(("setup:" + _secret()).encode()).decode()
+    expected = "Basic " + base64.b64encode(("setup:" + _secret()).encode()).decode()
     if not hmac.compare_digest(auth, expected):
         raise HTTPException(401, "Authentication required")
     values = {
@@ -101,9 +106,34 @@ async def live(key: str | None = None):
     if not _authorized(key):
         raise HTTPException(401, "Unauthorized")
     try:
-        data = await make_driver(_config()).get_live_data()
-        return {k: data.get(k) for k in ("soc", "pbat", "ppv", "pgrid", "pload")}
-    except AlphaESSUnavailable as exc:
+        data = await _driver().get_live_data()
+        return data
+    except (AlphaESSUnavailable, AlphaESSApiError) as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/control")
+async def control(request: Request, key: str | None = None):
+    if not _authorized(key):
+        raise HTTPException(401, "Unauthorized")
+    try:
+        body = await request.json()
+        action = body.get("action")
+        driver = _driver()
+        if action == "charge":
+            result = await driver.charge_now()
+        elif action == "stop_charge":
+            result = await driver.stop_charging()
+        elif action == "hold_discharge":
+            result = await driver.set_discharge_enabled(False)
+        elif action == "resume_discharge":
+            result = await driver.set_discharge_enabled(True)
+        else:
+            raise HTTPException(400, "Unknown control action.")
+        return {"status": "SUCCESS", "action": action, **result}
+    except HTTPException:
+        raise
+    except (AlphaESSUnavailable, AlphaESSApiError) as exc:
         raise HTTPException(502, str(exc)) from exc
 
 
@@ -139,16 +169,16 @@ def _devices() -> list[dict]:
             "name": {"name": "AlphaESS Battery"},
             "willReportState": False,
             "attributes": {"queryOnlyEnergyStorage": True, "energyStorageDistanceUnitForGoogle": "PERCENTAGE", "isRechargeable": True},
-            "deviceInfo": {"manufacturer": "AlphaESS", "model": "Energy Storage System", "hwVersion": "unknown", "swVersion": "1.0.0"},
+            "deviceInfo": {"manufacturer": "AlphaESS", "model": "Energy Storage System", "hwVersion": "unknown", "swVersion": "1.1.0"},
         },
         {
-            "id": "alphaess-charge-now", "type": "action.devices.types.SWITCH",
-            "traits": ["action.devices.traits.OnOff"], "name": {"name": "Charge Battery Now"},
+            "id": "alphaess-grid-charge", "type": "action.devices.types.SWITCH",
+            "traits": ["action.devices.traits.OnOff"], "name": {"name": "AlphaESS Grid Charging"},
             "willReportState": False, "attributes": {},
         },
         {
-            "id": "alphaess-hold-battery", "type": "action.devices.types.SWITCH",
-            "traits": ["action.devices.traits.OnOff"], "name": {"name": "Hold Battery Discharge"},
+            "id": "alphaess-discharge", "type": "action.devices.types.SWITCH",
+            "traits": ["action.devices.traits.OnOff"], "name": {"name": "AlphaESS Battery Discharge"},
             "willReportState": False, "attributes": {},
         },
     ]
@@ -157,8 +187,7 @@ def _devices() -> list[dict]:
 @app.post("/smarthome")
 async def smarthome(request: Request):
     body = await request.json()
-    headers = request.headers.get("authorization", "")
-    supplied = headers.removeprefix("Bearer ").strip()
+    supplied = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
     if not _authorized(supplied):
         raise HTTPException(401, "Invalid bearer token")
     request_id = body.get("requestId", "unknown")
@@ -172,32 +201,53 @@ async def smarthome(request: Request):
         return {"requestId": request_id, "payload": {"agentUserId": "alphaess-user-1", "devices": _devices()}}
 
     if intent == "action.devices.QUERY":
-        ids = payload.get("devices", [])
         try:
-            data = await make_driver(_config()).get_live_data()
-        except AlphaESSUnavailable as exc:
+            ids = payload.get("devices", [])
+            driver = _driver()
+            result = {}
+            needs_charge = any(x.get("id") == "alphaess-grid-charge" for x in ids)
+            needs_discharge = any(x.get("id") == "alphaess-discharge" for x in ids)
+            charge = await driver.get_charge_config() if needs_charge else {}
+            discharge = await driver.get_discharge_config() if needs_discharge else {}
+            for device in ids:
+                did = device.get("id")
+                if did == "alphaess-battery":
+                    live_data = await driver.get_live_data()
+                    result[did] = {
+                        "status": "SUCCESS",
+                        "capacityRemaining": {"rawValue": float(live_data["soc"] or 0), "unit": "PERCENTAGE"},
+                        "isCharging": float(live_data["pbat"] or 0) < 0,
+                    }
+                elif did == "alphaess-grid-charge":
+                    result[did] = {"status": "SUCCESS", "on": bool(int(charge.get("gridCharge", 0)))}
+                elif did == "alphaess-discharge":
+                    result[did] = {"status": "SUCCESS", "on": bool(int(discharge.get("ctrDis", 0)))}
+                else:
+                    result[did] = {"status": "ERROR", "errorCode": "deviceNotFound"}
+            return {"requestId": request_id, "payload": {"devices": result}}
+        except (AlphaESSUnavailable, AlphaESSApiError) as exc:
             return JSONResponse(_google_error(request_id, "deviceOffline", str(exc)))
-        result = {}
-        for device in ids:
-            did = device.get("id")
-            if did == "alphaess-battery":
-                result[did] = {
-                    "status": "SUCCESS",
-                    "capacityRemaining": {"rawValue": float(data["soc"] or 0), "unit": "PERCENTAGE"},
-                    "isCharging": float(data["pbat"] or 0) < 0,
-                }
-            elif did in ("alphaess-charge-now", "alphaess-hold-battery"):
-                result[did] = {"status": "ERROR", "errorCode": "functionNotSupported"}
-            else:
-                result[did] = {"status": "ERROR", "errorCode": "deviceNotFound"}
-        return {"requestId": request_id, "payload": {"devices": result}}
 
     if intent == "action.devices.EXECUTE":
         commands = []
+        driver = _driver()
         for command in payload.get("commands", []):
             for execution in command.get("execution", []):
+                params = execution.get("params", {})
+                on = bool(params.get("on"))
                 for device in command.get("devices", []):
-                    commands.append({"ids": [device.get("id")], "status": "ERROR", "errorCode": "functionNotSupported"})
+                    did = device.get("id")
+                    try:
+                        if did == "alphaess-grid-charge":
+                            result = await (driver.charge_now() if on else driver.stop_charging())
+                        elif did == "alphaess-discharge":
+                            result = await driver.set_discharge_enabled(on)
+                        else:
+                            commands.append({"ids": [did], "status": "ERROR", "errorCode": "deviceNotFound"})
+                            continue
+                        commands.append({"ids": [did], "status": "SUCCESS", "states": {"on": on, "online": True}})
+                    except (AlphaESSUnavailable, AlphaESSApiError) as exc:
+                        commands.append({"ids": [did], "status": "ERROR", "errorCode": "hardError", "debugString": str(exc)})
         return {"requestId": request_id, "payload": {"commands": commands}}
 
     return JSONResponse(_google_error(request_id, "notSupported", f"Unsupported intent: {intent}"))
