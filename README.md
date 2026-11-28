@@ -1,20 +1,38 @@
 # AlphaESS Google Home Bridge
 
-A FastAPI bridge with encrypted local credential storage, an OpenAPI telemetry adapter,
-a mobile-friendly dashboard, and Google Home Cloud-to-Cloud account-linking/webhook routes.
+FastAPI bridge for AlphaESS OpenAPI monitoring, documented charge/discharge schedule controls,
+a mobile-friendly dashboard, and Google Home Cloud-to-Cloud SYNC/QUERY/EXECUTE routes.
 
-## Current safety and compatibility scope
+## Features
 
-- **Live monitoring:** reads `soc`, `pbat`, `ppv`, `pgrid`, and `pload` through the
-  `alphaessopenapi` Python SDK.
-- **Google Home:** implements `/auth`, `/token`, and `/smarthome` SYNC/QUERY scaffolding.
-- **Controls:** intentionally disabled. This build does not reverse-engineer or call
-  undocumented AlphaESS mobile-app endpoints, and it does not bypass AlphaESS write limits.
-  The two switch devices are advertised as placeholders and return `functionNotSupported`.
-  Enable controls only after AlphaESS supplies a documented, supported control API.
-- **Persistence:** setup values are encrypted in `config.enc`. On Render, use a persistent
-  disk mounted at the app's working directory or provide a durable `CONFIG_PATH`; otherwise
-  the file may be lost on redeploy.
+- Live telemetry: `soc`, `pbat`, `ppv`, `pgrid`, and `pload`.
+- Dashboard controls using only the documented `alphaessopenapi` SDK methods:
+  - Charge battery: enables grid charging with a one-hour time window, rounded down to
+    the current local 15-minute boundary, and a 100% charge ceiling.
+  - Stop charging: disables grid charging and clears both legacy charge periods.
+  - Hold discharge: sets `ctrDis=0`, preserving the existing discharge cutoff and time periods.
+  - Resume discharge: sets `ctrDis=1`, preserving the existing discharge cutoff and time periods.
+- Google Home On/Off devices for grid charging and battery discharge.
+- Encrypted local configuration storage.
+
+## Important AlphaESS control behaviour
+
+The charge API configures a **grid-charge permission window**. It does not guarantee that the
+inverter will immediately draw power from the grid; inverter firmware, system mode, account
+permissions, and other AlphaESS controls still apply.
+
+The legacy `updateChargeConfigInfo` and `updateDisChargeConfigInfo` endpoints replace the
+complete corresponding schedule. The bridge sends all required fields. For discharge toggles,
+it reads the current schedule first and preserves the other fields.
+
+AlphaESS documentation describes these legacy schedule writes as limited to once per 24 hours.
+If AlphaESS rejects a write, the dashboard displays the returned API code, message, and
+extended message when present. A write that is rejected by AlphaESS is not retried automatically.
+Some installations may have different permissions or newer scheduling APIs; verify behaviour
+with your AlphaESS account before relying on automation.
+
+The one-hour charge window is refused if its calculated end crosses local midnight, because the
+legacy two-period time-of-day API cannot safely represent that case in this implementation.
 
 ## Run locally
 
@@ -34,20 +52,20 @@ Open `/setup` and authenticate with HTTP Basic:
 The setup form saves the OpenAPI App ID, App Secret, inverter/system serial number,
 and timezone. Environment variables override the encrypted file.
 
-Open `/dashboard?key=YOUR_AUTH_SECRET` for live telemetry.
+Open `/dashboard?key=YOUR_AUTH_SECRET` for telemetry and controls.
 
 ## Environment variables
 
 | Variable | Required | Description |
 |---|---:|---|
-| `AUTH_SECRET` | Yes | Random secret, at least 24 characters; protects setup/dashboard and signs the local config key |
+| `AUTH_SECRET` | Yes | Random secret, at least 24 characters; protects setup/dashboard and derives the local config encryption key |
 | `ALPHAESS_APP_ID` | No | AlphaESS OpenAPI App ID; overrides encrypted config |
 | `ALPHAESS_APP_SECRET` | No | AlphaESS OpenAPI App Secret; overrides encrypted config |
 | `ALPHAESS_SYS_SN` | No | AlphaESS system/inverter serial number; overrides encrypted config |
 | `TIMEZONE` | No | Defaults to `Europe/Amsterdam` |
 | `CONFIG_PATH` | No | Defaults to `config.enc` |
 
-Do not commit `.env`, `config.enc`, or credentials. Back up `AUTH_SECRET` securely:
+Do not commit `.env`, `config.enc`, or credentials. Back up `AUTH_SECRET securely:
 without it, the encrypted config cannot be decrypted.
 
 ## Deployment
@@ -58,12 +76,6 @@ without it, the encrypted config cannot be decrypted.
 - **Railway:** deploy from the included Dockerfile and set the environment variables.
 - **Cloud Run:** deploy the Dockerfile and provide secrets through Secret Manager. For
   persistent config, use a managed persistent store rather than the container filesystem.
-
-Container command:
-
-```bash
-uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
-```
 
 ## Google Home Console
 
@@ -80,21 +92,19 @@ Configure the OAuth client and test account-linking against your deployed HTTPS 
 Google's Cloud-to-Cloud documentation:
 https://developers.home.google.com/cloud-to-cloud
 
-## Important production hardening before public use
+## Production hardening still required
+
+This repository remains a starter implementation, not a production-certified integration.
+Before exposing it publicly:
 
 1. Configure HTTPS and a strong `AUTH_SECRET`.
-2. Use a persistent encrypted volume or external secret store.
-3. Replace the in-memory one-time OAuth code store with Redis or a database before
-   running multiple instances or relying on codes across restarts.
-4. Validate AlphaESS SDK response field names against your account's actual API payload.
-5. Add vendor-supported command endpoints only after confirming the official API contract.
-6. Review Google's current EnergyStorage trait schema and test SYNC/QUERY in the
-   Developer Console before production certification.
-
-**This repository is a starter implementation, not a production-certified integration.**
-The current OAuth token implementation is intentionally minimal and must be replaced
-with per-user, expiring, securely stored tokens and registered redirect-URI validation
-before exposing the service publicly.
+2. Use persistent encrypted storage or an external secret store.
+3. Replace the in-memory OAuth code store with durable storage before using multiple instances.
+4. Replace the minimal OAuth token flow with per-user, expiring tokens and registered
+   redirect-URI validation.
+5. Review Google's current EnergyStorage trait schema and test SYNC/QUERY/EXECUTE in the
+   Developer Console.
+6. Verify charge/discharge control behaviour and rate limits on the specific AlphaESS system.
 
 ## Health
 
