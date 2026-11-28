@@ -65,7 +65,7 @@ Open `/dashboard?key=YOUR_AUTH_SECRET` for telemetry and controls.
 | `TIMEZONE` | No | Defaults to `Europe/Amsterdam` |
 | `CONFIG_PATH` | No | Defaults to `config.enc` |
 
-Do not commit `.env`, `config.enc`, or credentials. Back up `AUTH_SECRET securely:
+Do not commit `.env`, `config.enc`, or credentials. Back up `AUTH_SECRET` securely:
 without it, the encrypted config cannot be decrypted.
 
 ## Deployment
