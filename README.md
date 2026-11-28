@@ -59,6 +59,9 @@ Open `/dashboard?key=YOUR_AUTH_SECRET` for telemetry and controls.
 | Variable | Required | Description |
 |---|---:|---|
 | `AUTH_SECRET` | Yes | Random secret, at least 24 characters; protects setup/dashboard and derives the local config encryption key |
+| `GOOGLE_OAUTH_CLIENT_ID` | Yes for Google Home | OAuth client ID entered in Google Home Developer Console |
+| `GOOGLE_OAUTH_CLIENT_SECRET` | Yes for Google Home | Matching OAuth client secret; keep it only in Render environment variables and Google Console |
+| `GOOGLE_LINK_PASSWORD` | Yes for Google Home | Private password entered on the AlphaESS approval page when linking Google |
 | `ALPHAESS_APP_ID` | No | AlphaESS OpenAPI App ID; overrides encrypted config |
 | `ALPHAESS_APP_SECRET` | No | AlphaESS OpenAPI App Secret; overrides encrypted config |
 | `ALPHAESS_SYS_SN` | No | AlphaESS system/inverter serial number; overrides encrypted config |
