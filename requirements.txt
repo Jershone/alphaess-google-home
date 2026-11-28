@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+alphaessopenapi
+httpx
+cryptography
+pydantic
+python-multipart
+jinja2
