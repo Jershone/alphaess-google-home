@@ -17,10 +17,10 @@ DEFAULTS: dict[str, Any] = {
     "capacity_kwh": 10.0,
     "charge_kw": 3.0,
     "efficiency": 0.85,
-    "target_soc": 90,
-    "min_spread": 0.04,
+    "target_soc": 100,
+    "min_spread": 0.03,
     "discharge_hours": 4.0,
-    "peak_only_discharge": True,
+    "peak_only_discharge": False,
     "plan_time": "15:30",
     "min_write_hours": 20,
     "pv_kwp": 5.0,
@@ -79,121 +79,158 @@ def _dedupe(ws: list[dict]) -> list[dict]:
     return out[:2]
 
 
+def _runs(hz: list[dict], below: list[bool]) -> list[list[int]]:
+    """Maximal runs of consecutive 15-min slots (same day) that are below their day average."""
+    runs: list[list[int]] = []
+    for i, ok in enumerate(below):
+        if not ok:
+            continue
+        if runs and runs[-1][-1] == i - 1 and hz[i - 1]["dt"].date() == hz[i]["dt"].date() \
+                and hz[i]["dt"] - hz[i - 1]["dt"] == timedelta(minutes=15):
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    return runs
+
+
+def _best_sub(hz: list[dict], run: list[int], n: int) -> list[int]:
+    best, score = run[:n], None
+    for s in range(0, len(run) - n + 1):
+        sub = run[s:s + n]
+        v = sum(hz[j]["price"] for j in sub) / n
+        if score is None or v < score:
+            best, score = sub, v
+    return best
+
+
 def make_plan(prices: list[dict], soc: float | None, cfg: dict[str, Any],
               solar: dict[str, Any] | None = None, now: datetime | None = None) -> dict[str, Any]:
     tz = ZoneInfo(cfg.get("timezone", "Europe/Amsterdam"))
     now = (now or datetime.now(timezone.utc)).astimezone(tz)
     floor = now.replace(minute=(now.minute // 15) * 15, second=0, microsecond=0)
-    hz = [{"dt": parse(s["start"]).astimezone(tz), "price": s["price"]} for s in prices]
-    hz = [h for h in hz if floor <= h["dt"] < floor + timedelta(hours=24)]
-    hz.sort(key=lambda h: h["dt"])
+    allp = [{"dt": parse(s["start"]).astimezone(tz), "price": s["price"]} for s in prices]
+    by_day: dict[Any, list[float]] = {}
+    for h in allp:
+        by_day.setdefault(h["dt"].date(), []).append(h["price"])
+    day_avg = {d: sum(v) / len(v) for d, v in by_day.items()}
+    hz = sorted((h for h in allp if floor <= h["dt"] < floor + timedelta(hours=24)), key=lambda h: h["dt"])
     plan: dict[str, Any] = {
         "created": now.isoformat(timespec="seconds"), "charge": [], "discharge": [],
         "target_soc": int(cfg["target_soc"]), "discharge_control": False, "verdict": "no_data",
         "headline": "", "why": [], "horizon_slots": len(hz), "soc": soc, "saving_eur": None,
         "solar": solar or {}, "need_kwh": 0.0,
+        "day_avgs": {lbl: round(v, 4) for d, v in sorted(day_avg.items())
+                     if (lbl := _day_label(datetime.combine(d, datetime.min.time(), tz), now)) in ("today", "tomorrow")},
     }
     if len(hz) < 16:
         plan["headline"] = "Not enough price data yet. Tomorrow's prices usually appear mid-afternoon."
         return plan
 
-    prices_only = [h["price"] for h in hz]
-    avg_all, lo_all, hi_all = sum(prices_only) / len(hz), min(prices_only), max(prices_only)
-    plan["stats"] = {"min": round(lo_all, 4), "max": round(hi_all, 4), "avg": round(avg_all, 4),
-                     "now": round(hz[0]["price"], 4)}
+    pr = [h["price"] for h in hz]
+    lo_all, hi_all = min(pr), max(pr)
+    plan["stats"] = {"min": round(lo_all, 4), "max": round(hi_all, 4),
+                     "avg": round(sum(pr) / len(pr), 4), "now": round(hz[0]["price"], 4)}
+    below = [h["price"] < day_avg[h["dt"].date()] for h in hz]
+    above = [h["price"] >= day_avg[h["dt"].date()] for h in hz]
 
     cap = cfg["capacity_kwh"]
     soc_now = 50.0 if soc is None else float(soc)
-    gap_kwh = max(0.0, (cfg["target_soc"] - soc_now) / 100 * cap)
+    target = float(cfg["target_soc"])
+    gap_kwh = max(0.0, (target - soc_now) / 100 * cap)
     solar_batt = 0.0
     if solar and solar.get("kwh") is not None:
-        day_load = cfg["daily_home_kwh"] * 0.4
-        solar_batt = min(cap, max(0.0, solar["kwh"] - day_load))
+        solar_batt = min(cap, max(0.0, solar["kwh"] - cfg["daily_home_kwh"] * 0.4))
     need_kwh = max(0.0, gap_kwh - solar_batt)
     plan["need_kwh"] = round(need_kwh, 2)
+    n = min(48, math.ceil(need_kwh / (cfg["charge_kw"] * 0.25))) if need_kwh > 0.5 else 0
 
-    per_slot = cfg["charge_kw"] * 0.25
-    n_charge = min(48, math.ceil(need_kwh / per_slot)) if need_kwh > 0.2 else 0
-    m = max(4, int(cfg["discharge_hours"] * 4))
-
+    runs = _runs(hz, below)
     charge_idx: list[int] = []
-    if n_charge:
-        block = _best_block(hz, n_charge, False, set())
-        if block is None:
-            cheap = sorted(range(len(hz)), key=lambda j: hz[j]["price"])[:n_charge]
-            charge_idx = sorted(cheap)
-        else:
-            charge_idx = block
+    if n and runs:
+        remaining, pool = n, [r for r in runs]
+        for _ in range(2):
+            if remaining <= 0 or not pool:
+                break
+            fit = [r for r in pool if len(r) >= remaining]
+            if fit:
+                cands = [(_best_sub(hz, r, remaining), r) for r in fit]
+                pick, run = min(cands, key=lambda c: sum(hz[j]["price"] for j in c[0]) / len(c[0]))
+            else:
+                run = max(pool, key=len)
+                pick = run
+            charge_idx += pick
+            remaining -= len(pick)
+            pool = [r for r in pool if r is not run]
+    charge_idx = sorted(charge_idx)
+
+    exp_idx = [i for i, ok in enumerate(above) if ok]
+    hi = sum(hz[j]["price"] for j in exp_idx) / len(exp_idx) if exp_idx else hi_all
     taken = set(charge_idx)
     peak_blocks: list[list[int]] = []
-    if m >= 8:
-        half = m // 2
-        for _ in range(2):
-            b = _best_block(hz, half, True, taken)
-            if b:
-                peak_blocks.append(b)
-                taken |= set(range(max(0, b[0] - 4), min(len(hz), b[-1] + 5)))
-    else:
-        b = _best_block(hz, m, True, taken)
+    m = max(4, int(cfg["discharge_hours"] * 4))
+    for size in ([m // 2, m // 2] if m >= 8 else [m]):
+        b = _best_block(hz, size, True, taken)
         if b:
             peak_blocks.append(b)
-    peak_idx = sorted(j for b in peak_blocks for j in b)
+            taken |= set(range(max(0, b[0] - 4), min(len(hz), b[-1] + 5)))
+    if peak_blocks:
+        plan["discharge"] = sorted(_dedupe([_window(hz, b, now) for b in peak_blocks]), key=lambda w: (w["date"], w["start"]))
+        plan["discharge_control"] = bool(cfg.get("peak_only_discharge"))
+    lo = sum(hz[j]["price"] for j in charge_idx) / len(charge_idx) if charge_idx else None
+    avg_today = day_avg[hz[0]["dt"].date()]
+    spread = (hi * cfg["efficiency"] - lo) if lo is not None else None
+    plan.update(avg_low=round(lo, 4) if lo is not None else None, avg_high=round(hi, 4),
+                spread=round(spread, 4) if spread is not None else None)
 
-    if charge_idx:
-        lo = sum(hz[j]["price"] for j in charge_idx) / len(charge_idx)
-        lo_label = "grid charging"
-    else:
-        quart = sorted(prices_only)[: max(4, len(hz) // 4)]
-        lo = sum(quart) / len(quart)
-        lo_label = "the cheapest quarter of hours"
-    hi = sum(hz[j]["price"] for j in peak_idx) / len(peak_idx) if peak_idx else avg_all
-    spread = hi * cfg["efficiency"] - lo
-    plan.update(avg_low=round(lo, 4), avg_high=round(hi, 4), spread=round(spread, 4))
-    worth = spread >= cfg["min_spread"]
-    plan["verdict"] = "worth" if worth else "skip"
-
-    why: list[str] = []
-    why.append(f"Battery is at {soc_now:.0f}% and the target is {cfg['target_soc']}%, so it is {gap_kwh:.1f} kWh short.")
+    why = [f"Battery is at {soc_now:.0f}%, target {target:.0f}%: {gap_kwh:.1f} kWh to fill."]
     if solar and solar.get("kwh") is not None:
         if solar_batt >= 0.3:
             why.append(f"Solar forecast for {solar.get('day', 'the next day')}: about {solar['kwh']:.1f} kWh, "
-                       f"roughly {solar_batt:.1f} kWh of it can reach the battery. Grid need: {need_kwh:.1f} kWh.")
+                       f"roughly {solar_batt:.1f} kWh can reach the battery. Grid need: {need_kwh:.1f} kWh.")
         else:
             why.append(f"Solar forecast for {solar.get('day', 'the next day')}: only about {solar['kwh']:.1f} kWh, "
-                       f"and your home uses most of it, so the grid has to fill {need_kwh:.1f} kWh.")
+                       f"your home uses most of it, so the grid has to fill {need_kwh:.1f} kWh.")
     else:
-        why.append("No solar forecast available, so the plan assumes the grid has to fill the whole gap.")
-    why.append(f"Prices in the next 24 h range from {_ct(lo_all)} to {_ct(hi_all)}, average {_ct(avg_all)}.")
+        why.append("No solar forecast available, so the grid has to fill the whole gap.")
+    avgs = ", ".join(f"{k} {_ct(v)}" for k, v in plan["day_avgs"].items())
+    why.append(f"Day averages: {avgs}. Cheap means below the day's average, expensive means above it.")
 
-    if worth:
-        if charge_idx:
-            plan["charge"] = _dedupe([_window(hz, [j for j in charge_idx if hz[j]["dt"].date() == d], now)
-                                      for d in sorted({hz[j]["dt"].date() for j in charge_idx})])
-            c = plan["charge"][0]
-            why.append(f"Cheapest {n_charge / 4:.2g} h block is {c['start']}-{c['end']} ({c['day']}) at {_ct(lo)} per kWh.")
-        else:
-            why.append("No grid charging needed, the battery is already full enough or the sun will fill it.")
-        if cfg.get("peak_only_discharge") and peak_blocks:
-            plan["discharge"] = _dedupe([_window(hz, b, now) for b in peak_blocks])
-            plan["discharge_control"] = True
-            ws = " and ".join(f"{w['start']}-{w['end']} ({w['day']})" for w in plan["discharge"])
-            why.append(f"Most expensive hours: {ws}, avg {_ct(hi)}. The battery covers the home then, outside them it rests.")
-        why.append(f"After {cfg['efficiency'] * 100:.0f}% round-trip losses each kWh cycled earns about {_ct(spread)}.")
-        if charge_idx:
-            plan["saving_eur"] = round(need_kwh * spread, 2)
-        w = plan["charge"][0] if plan["charge"] else None
-        parts = []
-        if w:
-            parts.append(f"Charge {w['start']}-{w['end']} ({w['day']}) at {_ct(lo)}")
-        if plan["discharge"]:
-            parts.append("power the home " + " and ".join(f"{d['start']}-{d['end']}" for d in plan["discharge"]) + f" at {_ct(hi)}")
-        plan["headline"] = ", ".join(parts).capitalize() + "." if parts else "Battery is fine as it is."
-        if plan["saving_eur"]:
-            plan["headline"] += f" Saves about \u20ac{plan['saving_eur']:.2f}."
+    if n == 0:
+        plan["verdict"] = "full"
+        why.append("No grid charging needed: the battery is full enough or the sun will fill it.")
+        plan["headline"] = "Battery is covered, nothing to charge from the grid."
+    elif not charge_idx:
+        plan["verdict"] = "skip"
+        why.append("No cheap hours found below the day's average in the next 24 hours.")
+        plan["headline"] = "No cheap hours to charge in."
+    elif spread is not None and spread < cfg["min_spread"]:
+        plan["verdict"] = "skip"
+        why.append(f"Cheap hours cost {_ct(lo)} but expensive hours average {_ct(hi)}. After losses the gain is only "
+                   f"{_ct(max(spread, 0))} per kWh, below your {_ct(cfg['min_spread'])} minimum.")
+        plan["headline"] = f"Not worth charging from the grid now: gain only {_ct(max(spread, 0))} per kWh."
+        charge_idx = []
     else:
-        why.append(f"Best case gain is only {_ct(max(spread, 0))} per kWh against {lo_label}, below your {_ct(cfg['min_spread'])} minimum.")
-        why.append("The battery keeps powering the home as normal and nothing is scheduled.")
-        plan["headline"] = f"Not worth cycling the battery now: the price gap is only {_ct(max(spread, 0))} after losses."
+        plan["verdict"] = "worth"
+        plan["charge"] = _dedupe([_window(hz, [j for j in charge_idx if hz[j]["dt"].date() == d], now)
+                                  for d in sorted({hz[j]["dt"].date() for j in charge_idx})])
+        c = plan["charge"][0]
+        below_by = day_avg[hz[charge_idx[0]]["dt"].date()] - lo
+        why.append(f"Charging block {c['start']}-{c['end']} ({c['day']}) costs {_ct(lo)}, {_ct(below_by)} below that day's average.")
+        why.append(f"After {cfg['efficiency'] * 100:.0f}% round-trip losses each stored kWh saves about {_ct(spread)} "
+                   f"against the expensive hours ({_ct(hi)} average).")
+        plan["saving_eur"] = round(need_kwh * spread, 2)
+        plan["headline"] = (f"Charge to {target:.0f}% at {c['start']}-{c['end']} ({c['day']}) for {_ct(lo)}, "
+                            f"below the day average. Saves about \u20ac{plan['saving_eur']:.2f}.")
+
+    if plan["discharge"]:
+        ws = " and ".join(f"{w['start']}-{w['end']} ({w['day']})" for w in plan["discharge"])
+        if plan["discharge_control"]:
+            why.append(f"Battery only discharges in the most expensive hours: {ws}.")
+        else:
+            why.append(f"Most expensive hours: {ws}. The battery keeps powering your home the whole time, "
+                       f"so you never buy power from the grid while it has charge.")
+    why.append("Selling battery power back to the grid can't be set through the AlphaESS OpenAPI, "
+               "it only controls charge and discharge windows.")
     plan["why"] = why
     return plan
 
