@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 
+import ai
 import auto
 from alphaess_cloud import AlphaESSApiError, AlphaESSUnavailable
 from config_store import load_config, save_config
@@ -15,11 +16,12 @@ from dashboard_ui import DASHBOARD
 from main import AUTH_SECRET, _authorized, _config, _driver, _secret, app
 from pricing import fetch_slots
 
-app.version = "2.0.0"
+app.version = "2.1.0"
 app.router.routes = [r for r in app.router.routes if getattr(r, "path", None) != "/dashboard"]
 
 NUMERIC = {"markup": float, "capacity_kwh": float, "charge_kw": float, "efficiency": float,
-           "target_soc": int, "min_spread": float, "discharge_hours": float, "min_write_hours": float}
+           "target_soc": int, "min_spread": float, "discharge_hours": float, "min_write_hours": float,
+           "pv_kwp": float, "daily_home_kwh": float, "lat": float, "lon": float}
 
 
 def auto_cfg() -> dict[str, Any]:
@@ -134,3 +136,22 @@ async def auto_plan(request: Request, key: str | None = None):
     except (AlphaESSUnavailable, AlphaESSApiError) as exc:
         raise HTTPException(502, str(exc)) from exc
     return plan
+
+
+@app.post("/api/auto/explain")
+async def auto_explain(key: str | None = None):
+    _check(key)
+    plan = auto.STATE.last_plan
+    if not plan or plan.get("verdict") == "no_data":
+        raise HTTPException(409, "Make a plan first.")
+    cache = auto.STATE.ai
+    k = auto.plan_key(plan) + str(plan.get("soc")) + plan.get("headline", "")
+    if cache["key"] == k and cache["text"]:
+        return {"text": cache["text"], "cached": True, "model": ai.MODEL}
+    try:
+        text = await ai.explain(plan)
+    except Exception as exc:
+        cache["error"] = str(exc)
+        raise HTTPException(502, str(exc)) from exc
+    cache.update(key=k, text=text, error="")
+    return {"text": text, "cached": False, "model": ai.MODEL}
